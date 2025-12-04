@@ -6,7 +6,7 @@ use std::{
     sync::LazyLock,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Local, Utc};
 use chrono_tz::Tz;
 use clap::{Parser, ValueEnum};
@@ -896,14 +896,40 @@ fn expand_root(root: Option<PathBuf>) -> Result<PathBuf> {
     let path_str = path.to_string_lossy();
 
     if let Some(stripped) = path_str.strip_prefix("~/") {
-        let home = std::env::var("HOME").context("HOME is not set")?;
-        return Ok(PathBuf::from(home).join(stripped));
+        let home = home_dir()?;
+        return Ok(home.join(stripped));
     }
 
     if path_str == "~" {
-        let home = std::env::var("HOME").context("HOME is not set")?;
-        return Ok(PathBuf::from(home));
+        let home = home_dir()?;
+        return Ok(home);
     }
 
     Ok(path)
+}
+
+fn home_dir() -> Result<PathBuf> {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return Ok(PathBuf::from(home));
+        }
+    }
+
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            return Ok(PathBuf::from(profile));
+        }
+    }
+
+    if let (Ok(drive), Ok(path)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+        let mut combined = String::with_capacity(drive.len() + path.len());
+        combined.push_str(&drive);
+        combined.push_str(&path);
+
+        if !combined.is_empty() {
+            return Ok(PathBuf::from(combined));
+        }
+    }
+
+    Err(anyhow!("Home directory is not set"))
 }
