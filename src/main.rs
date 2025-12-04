@@ -6,7 +6,8 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
+use chrono_tz::Tz;
 use clap::{Parser, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
@@ -38,8 +39,12 @@ struct Args {
     yearly: bool,
 
     /// Number of rows to show for each chart
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = 30)]
     rows: usize,
+
+    /// Show all rows (no cap) for each chart
+    #[arg(long)]
+    all: bool,
 
     /// Width of the ASCII bars
     #[arg(long, default_value_t = 48)]
@@ -52,6 +57,10 @@ struct Args {
     /// Print details about skipped/failed lines
     #[arg(long)]
     verbose: bool,
+
+    /// Timezone for bucketing dates (IANA name, e.g. America/New_York). Defaults to local time.
+    #[arg(long, value_name = "TZ")]
+    timezone: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -170,16 +179,24 @@ struct TokenEvent {
     usage: TokenUsage,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Timezone {
+    Local,
+    Named(Tz),
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let root = expand_root(args.root)?;
+    let timezone = resolve_timezone(args.timezone.as_deref())?;
 
     let show_any = args.daily || args.monthly || args.yearly;
     let show_daily = if show_any { args.daily } else { true };
     let show_monthly = if show_any { args.monthly } else { true };
     let show_yearly = if show_any { args.yearly } else { true };
+    let chart_rows = if args.all { None } else { Some(args.rows) };
 
-    let scan = scan_sessions(&root, args.verbose)?;
+    let scan = scan_sessions(&root, args.verbose, timezone)?;
 
     if scan.token_events == 0 {
         println!(
@@ -196,7 +213,7 @@ fn main() -> Result<()> {
         render_chart(
             "Yearly usage",
             &scan.yearly,
-            args.rows,
+            chart_rows,
             args.width,
             args.metric,
         );
@@ -206,7 +223,7 @@ fn main() -> Result<()> {
         render_chart(
             "Monthly usage",
             &scan.monthly,
-            args.rows,
+            chart_rows,
             args.width,
             args.metric,
         );
@@ -216,7 +233,7 @@ fn main() -> Result<()> {
         render_chart(
             "Daily usage",
             &scan.daily,
-            args.rows,
+            chart_rows,
             args.width,
             args.metric,
         );
@@ -232,7 +249,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn scan_sessions(root: &Path, verbose: bool) -> Result<ScanResult> {
+fn scan_sessions(root: &Path, verbose: bool, timezone: Timezone) -> Result<ScanResult> {
     let files: Vec<PathBuf> = WalkDir::new(root)
         .into_iter()
         .filter_map(|e| e.ok())
@@ -260,7 +277,7 @@ fn scan_sessions(root: &Path, verbose: bool) -> Result<ScanResult> {
     let results: Vec<ScanResult> = files
         .par_iter()
         .map(|path| {
-            let scan = scan_file(path, verbose);
+            let scan = scan_file(path, verbose, timezone);
             if let Some(pb) = &progress_for_threads {
                 pb.inc(1);
             }
@@ -280,7 +297,7 @@ fn scan_sessions(root: &Path, verbose: bool) -> Result<ScanResult> {
     Ok(result)
 }
 
-fn scan_file(path: &Path, verbose: bool) -> Result<ScanResult> {
+fn scan_file(path: &Path, verbose: bool, timezone: Timezone) -> Result<ScanResult> {
     let mut result = ScanResult::default();
     let mut prev_total: Option<TokenUsage> = None;
 
@@ -315,7 +332,7 @@ fn scan_file(path: &Path, verbose: bool) -> Result<ScanResult> {
             continue;
         };
 
-        add_event(&mut result, event);
+        add_event(&mut result, event, timezone);
     }
 
     result.files_scanned = 1;
@@ -386,11 +403,11 @@ fn parse_token_event(
     Some(TokenEvent { timestamp, usage })
 }
 
-fn add_event(result: &mut ScanResult, event: TokenEvent) {
+fn add_event(result: &mut ScanResult, event: TokenEvent, timezone: Timezone) {
     result.totals.add_usage(event.usage);
     result.token_events += 1;
 
-    let date = event.timestamp.date_naive();
+    let date = date_in_timezone(event.timestamp, timezone);
     let day_key = date.format("%Y-%m-%d").to_string();
     let month_key = date.format("%Y-%m").to_string();
     let year_key = date.format("%Y").to_string();
@@ -412,10 +429,30 @@ fn add_event(result: &mut ScanResult, event: TokenEvent) {
         .add_usage(event.usage);
 }
 
+fn resolve_timezone(name: Option<&str>) -> Result<Timezone> {
+    match name {
+        None => Ok(Timezone::Local),
+        Some(raw) if raw.eq_ignore_ascii_case("local") => Ok(Timezone::Local),
+        Some(raw) => {
+            let tz: Tz = raw.parse().with_context(|| {
+                format!("Invalid timezone '{raw}'. Use an IANA name like America/New_York.")
+            })?;
+            Ok(Timezone::Named(tz))
+        }
+    }
+}
+
+fn date_in_timezone(timestamp: DateTime<Utc>, timezone: Timezone) -> chrono::NaiveDate {
+    match timezone {
+        Timezone::Local => timestamp.with_timezone(&Local).date_naive(),
+        Timezone::Named(tz) => timestamp.with_timezone(&tz).date_naive(),
+    }
+}
+
 fn render_chart(
     title: &str,
     data: &BTreeMap<String, UsageBucket>,
-    rows: usize,
+    rows: Option<usize>,
     width: usize,
     metric: Metric,
 ) {
@@ -426,10 +463,9 @@ fn render_chart(
     println!("\n{title}:");
 
     let items: Vec<_> = data.iter().collect();
-    let slice = if items.len() > rows {
-        &items[items.len() - rows..]
-    } else {
-        &items[..]
+    let slice = match rows {
+        Some(limit) if items.len() > limit => &items[items.len() - limit..],
+        _ => &items[..],
     };
 
     let max_value = slice

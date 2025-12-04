@@ -24,9 +24,11 @@ codex-usage [FLAGS]
 
 - `--root DIR` scan a custom sessions directory (defaults to `~/.codex/sessions`)
 - `--daily` / `--monthly` / `--yearly` choose which breakdowns to show (all shown by default)
-- `--rows N` number of rows to display per chart (default 16)
+- `--rows N` number of rows to display per chart (default 30)
+- `--all` show every row (no per-chart cap)
 - `--width N` bar width in characters (default 48)
 - `--metric total|input|cached|output|reasoning|requests` value that scales the bars (default `total`)
+- `--timezone TZ` bucket timestamps in a specific timezone (IANA name); defaults to your local time
 - `--verbose` log parse errors for malformed lines
 
 ### Common examples
