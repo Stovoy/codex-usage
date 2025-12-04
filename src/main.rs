@@ -3,7 +3,6 @@ use std::{
     fs::File,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::LazyLock,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -12,7 +11,6 @@ use chrono_tz::Tz;
 use clap::{Parser, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 use walkdir::WalkDir;
@@ -570,17 +568,32 @@ fn is_prompt_event(value: &Value) -> bool {
 
 fn parse_loc_delta(value: &Value) -> Option<(u64, u64)> {
     let payload = value.get("payload")?;
+    if let Some(loc) = parse_apply_patch_payload(payload) {
+        return Some(loc);
+    }
+
     if payload.get("type").and_then(|v| v.as_str()) != Some("function_call_output") {
         return None;
     }
-    let output_text = extract_output_text(payload)?;
-    let (added, removed) = parse_loc_from_text(&output_text);
 
-    if added == 0 && removed == 0 {
-        None
-    } else {
-        Some((added, removed))
+    let output_text = extract_output_text(payload)?;
+    if !output_text.contains("*** Begin Patch") {
+        return None;
     }
+
+    count_loc_from_patch(&output_text)
+}
+
+fn parse_apply_patch_payload(payload: &Value) -> Option<(u64, u64)> {
+    if payload.get("type").and_then(|v| v.as_str()) != Some("custom_tool_call") {
+        return None;
+    }
+    if payload.get("name").and_then(|v| v.as_str()) != Some("apply_patch") {
+        return None;
+    }
+
+    let patch_text = payload.get("input").and_then(|v| v.as_str())?;
+    count_loc_from_patch(patch_text)
 }
 
 fn extract_output_text(payload: &Value) -> Option<String> {
@@ -602,24 +615,24 @@ fn extract_output_text(payload: &Value) -> Option<String> {
     }
 }
 
-static INSERTIONS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(\\d+) insertions?\(\+\)").unwrap());
-static DELETIONS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(\\d+) deletions?\(-\)").unwrap());
+fn count_loc_from_patch(text: &str) -> Option<(u64, u64)> {
+    let (added, removed) = parse_loc_from_text(text);
+    if added == 0 && removed == 0 {
+        None
+    } else {
+        Some((added, removed))
+    }
+}
 
 fn parse_loc_from_text(text: &str) -> (u64, u64) {
-    let mut added = 0;
-    let mut removed = 0;
+    let mut added: u64 = 0;
+    let mut removed: u64 = 0;
 
-    for caps in INSERTIONS_RE.captures_iter(text) {
-        if let Some(m) = caps.get(1) {
-            added += m.as_str().parse::<u64>().unwrap_or(0);
-        }
-    }
-
-    for caps in DELETIONS_RE.captures_iter(text) {
-        if let Some(m) = caps.get(1) {
-            removed += m.as_str().parse::<u64>().unwrap_or(0);
+    for line in text.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
         }
     }
 
@@ -932,4 +945,42 @@ fn home_dir() -> Result<PathBuf> {
     }
 
     Err(anyhow!("Home directory is not set"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn counts_loc_from_apply_patch_input() {
+        let value = json!({
+            "payload": {
+                "type": "custom_tool_call",
+                "status": "completed",
+                "name": "apply_patch",
+                "input": "*** Begin Patch\n*** Update File: demo.txt\n@@\n-old\n+new\n+next\n*** End Patch"
+            }
+        });
+
+        assert_eq!(parse_loc_delta(&value), Some((2, 1)));
+    }
+
+    #[test]
+    fn counts_patch_loc_from_function_output() {
+        let value = json!({
+            "payload": {
+                "type": "function_call_output",
+                "output": "*** Begin Patch\n*** Update File: demo.txt\n@@\n-old\n+new\n*** End Patch\n",
+            }
+        });
+
+        assert_eq!(parse_loc_delta(&value), Some((1, 1)));
+    }
+
+    #[test]
+    fn parse_loc_from_text_skips_headers() {
+        let patch = "+++ demo\n--- demo\n-removed\n+added\n";
+        assert_eq!(parse_loc_from_text(patch), (1, 1));
+    }
 }
