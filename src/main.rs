@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use clap::{Parser, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 use walkdir::WalkDir;
@@ -115,6 +116,11 @@ impl UsageBucket {
         self.requests += 1;
     }
 
+    fn merge(&mut self, other: UsageBucket) {
+        self.tokens += other.tokens;
+        self.requests += other.requests;
+    }
+
     fn metric_value(&self, metric: Metric) -> u64 {
         match metric {
             Metric::Total => self.tokens.total_tokens,
@@ -137,6 +143,25 @@ struct ScanResult {
     lines_seen: u64,
     lines_failed: u64,
     token_events: u64,
+}
+
+impl ScanResult {
+    fn merge(&mut self, other: ScanResult) {
+        self.totals.merge(other.totals);
+        merge_buckets(&mut self.yearly, other.yearly);
+        merge_buckets(&mut self.monthly, other.monthly);
+        merge_buckets(&mut self.daily, other.daily);
+        self.files_scanned += other.files_scanned;
+        self.lines_seen += other.lines_seen;
+        self.lines_failed += other.lines_failed;
+        self.token_events += other.token_events;
+    }
+}
+
+fn merge_buckets(left: &mut BTreeMap<String, UsageBucket>, right: BTreeMap<String, UsageBucket>) {
+    for (key, bucket) in right {
+        left.entry(key).or_default().merge(bucket);
+    }
 }
 
 #[derive(Debug)]
@@ -208,8 +233,6 @@ fn main() -> Result<()> {
 }
 
 fn scan_sessions(root: &Path, verbose: bool) -> Result<ScanResult> {
-    let mut result = ScanResult::default();
-
     let files: Vec<PathBuf> = WalkDir::new(root)
         .into_iter()
         .filter_map(|e| e.ok())
@@ -232,53 +255,70 @@ fn scan_sessions(root: &Path, verbose: bool) -> Result<ScanResult> {
         Some(pb)
     };
 
-    for path in files {
-        let mut prev_total: Option<TokenUsage> = None;
-        let file =
-            File::open(&path).with_context(|| format!("Failed to open {}", path.display()))?;
-        let reader = BufReader::new(file);
+    let progress_for_threads = progress.clone();
 
-        for line in reader.lines() {
-            result.lines_seen += 1;
-            let line = match line {
-                Ok(l) => l,
-                Err(err) => {
-                    result.lines_failed += 1;
-                    if verbose {
-                        eprintln!("Failed to read line in {}: {err}", path.display());
-                    }
-                    continue;
-                }
-            };
-
-            let value: Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(err) => {
-                    result.lines_failed += 1;
-                    if verbose {
-                        eprintln!("Failed to parse JSON in {}: {err}\n{line}", path.display());
-                    }
-                    continue;
-                }
-            };
-
-            let Some(event) = parse_token_event(&value, &mut prev_total, verbose) else {
-                continue;
-            };
-
-            add_event(&mut result, event);
-        }
-
-        result.files_scanned += 1;
-        if let Some(pb) = progress.as_ref() {
-            pb.inc(1);
-        }
-    }
+    let results: Vec<ScanResult> = files
+        .par_iter()
+        .map(|path| {
+            let scan = scan_file(path, verbose);
+            if let Some(pb) = &progress_for_threads {
+                pb.inc(1);
+            }
+            scan
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     if let Some(pb) = progress {
         pb.finish_with_message("scan complete");
     }
 
+    let mut result = ScanResult::default();
+    for scan in results {
+        result.merge(scan);
+    }
+
+    Ok(result)
+}
+
+fn scan_file(path: &Path, verbose: bool) -> Result<ScanResult> {
+    let mut result = ScanResult::default();
+    let mut prev_total: Option<TokenUsage> = None;
+
+    let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
+    let reader = BufReader::new(file);
+
+    for line in reader.lines() {
+        result.lines_seen += 1;
+        let line = match line {
+            Ok(l) => l,
+            Err(err) => {
+                result.lines_failed += 1;
+                if verbose {
+                    eprintln!("Failed to read line in {}: {err}", path.display());
+                }
+                continue;
+            }
+        };
+
+        let value: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(err) => {
+                result.lines_failed += 1;
+                if verbose {
+                    eprintln!("Failed to parse JSON in {}: {err}\n{line}", path.display());
+                }
+                continue;
+            }
+        };
+
+        let Some(event) = parse_token_event(&value, &mut prev_total, verbose) else {
+            continue;
+        };
+
+        add_event(&mut result, event);
+    }
+
+    result.files_scanned = 1;
     Ok(result)
 }
 
