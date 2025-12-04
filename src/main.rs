@@ -1,8 +1,9 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::File,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use anyhow::{Context, Result};
@@ -11,6 +12,7 @@ use chrono_tz::Tz;
 use clap::{Parser, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 use walkdir::WalkDir;
@@ -117,6 +119,10 @@ impl std::ops::AddAssign for TokenUsage {
 struct UsageBucket {
     tokens: TokenUsage,
     requests: u64,
+    prompts: u64,
+    sessions: u64,
+    loc_added: u64,
+    loc_removed: u64,
 }
 
 impl UsageBucket {
@@ -125,9 +131,26 @@ impl UsageBucket {
         self.requests += 1;
     }
 
+    fn add_prompt(&mut self) {
+        self.prompts += 1;
+    }
+
+    fn add_session(&mut self) {
+        self.sessions += 1;
+    }
+
+    fn add_churn(&mut self, added: u64, removed: u64) {
+        self.loc_added += added;
+        self.loc_removed += removed;
+    }
+
     fn merge(&mut self, other: UsageBucket) {
         self.tokens += other.tokens;
         self.requests += other.requests;
+        self.prompts += other.prompts;
+        self.sessions += other.sessions;
+        self.loc_added += other.loc_added;
+        self.loc_removed += other.loc_removed;
     }
 
     fn metric_value(&self, metric: Metric) -> u64 {
@@ -142,6 +165,25 @@ impl UsageBucket {
     }
 }
 
+#[derive(Debug)]
+struct DateKeys {
+    day: String,
+    month: String,
+    year: String,
+}
+
+#[derive(Debug, Clone)]
+struct SessionSummary {
+    id: String,
+    tokens: TokenUsage,
+    requests: u64,
+    prompts: u64,
+    loc_added: u64,
+    loc_removed: u64,
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Default)]
 struct ScanResult {
     totals: UsageBucket,
@@ -152,6 +194,7 @@ struct ScanResult {
     lines_seen: u64,
     lines_failed: u64,
     token_events: u64,
+    biggest_session: Option<SessionSummary>,
 }
 
 impl ScanResult {
@@ -164,6 +207,8 @@ impl ScanResult {
         self.lines_seen += other.lines_seen;
         self.lines_failed += other.lines_failed;
         self.token_events += other.token_events;
+        self.biggest_session =
+            pick_biggest_session(self.biggest_session.take(), other.biggest_session);
     }
 }
 
@@ -173,9 +218,37 @@ fn merge_buckets(left: &mut BTreeMap<String, UsageBucket>, right: BTreeMap<Strin
     }
 }
 
-#[derive(Debug)]
+fn pick_biggest_session(
+    left: Option<SessionSummary>,
+    right: Option<SessionSummary>,
+) -> Option<SessionSummary> {
+    match (left, right) {
+        (None, other) => other,
+        (some, None) => some,
+        (Some(a), Some(b)) => {
+            if a.tokens.total_tokens != b.tokens.total_tokens {
+                if a.tokens.total_tokens > b.tokens.total_tokens {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            } else if a.requests != b.requests {
+                if a.requests > b.requests {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            } else if a.prompts >= b.prompts {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct TokenEvent {
-    timestamp: DateTime<Utc>,
     usage: TokenUsage,
 }
 
@@ -183,6 +256,39 @@ struct TokenEvent {
 enum Timezone {
     Local,
     Named(Tz),
+}
+
+#[derive(Default)]
+struct SessionBucketTracker {
+    daily: HashSet<String>,
+    monthly: HashSet<String>,
+    yearly: HashSet<String>,
+}
+
+impl SessionBucketTracker {
+    fn note_session(&mut self, result: &mut ScanResult, keys: &DateKeys) {
+        if self.daily.insert(keys.day.clone()) {
+            result
+                .daily
+                .entry(keys.day.clone())
+                .or_default()
+                .add_session();
+        }
+        if self.monthly.insert(keys.month.clone()) {
+            result
+                .monthly
+                .entry(keys.month.clone())
+                .or_default()
+                .add_session();
+        }
+        if self.yearly.insert(keys.year.clone()) {
+            result
+                .yearly
+                .entry(keys.year.clone())
+                .or_default()
+                .add_session();
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -207,12 +313,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    print_summary(&scan);
-
-    if show_yearly {
+    if show_daily {
         render_chart(
-            "Yearly usage",
-            &scan.yearly,
+            "Daily usage",
+            &scan.daily,
             chart_rows,
             args.width,
             args.metric,
@@ -229,15 +333,18 @@ fn main() -> Result<()> {
         );
     }
 
-    if show_daily {
+    if show_yearly {
         render_chart(
-            "Daily usage",
-            &scan.daily,
+            "Yearly usage",
+            &scan.yearly,
             chart_rows,
             args.width,
             args.metric,
         );
     }
+
+    println!();
+    print_summary(&scan, timezone);
 
     if scan.lines_failed > 0 && !args.verbose {
         eprintln!(
@@ -264,7 +371,7 @@ fn scan_sessions(root: &Path, verbose: bool, timezone: Timezone) -> Result<ScanR
         let pb = ProgressBar::new(files.len() as u64);
         pb.set_style(
             ProgressStyle::with_template(
-                "{spinner:.blue} scanning {pos}/{len} files [{elapsed_precise}] {wide_bar}",
+                "{spinner:.blue}Scanning {pos}/{len} files [{elapsed_precise}] {wide_bar}",
             )
             .unwrap()
             .progress_chars("#>-"),
@@ -287,6 +394,7 @@ fn scan_sessions(root: &Path, verbose: bool, timezone: Timezone) -> Result<ScanR
 
     if let Some(pb) = progress {
         pb.finish_with_message("scan complete");
+        println!();
     }
 
     let mut result = ScanResult::default();
@@ -300,6 +408,17 @@ fn scan_sessions(root: &Path, verbose: bool, timezone: Timezone) -> Result<ScanR
 fn scan_file(path: &Path, verbose: bool, timezone: Timezone) -> Result<ScanResult> {
     let mut result = ScanResult::default();
     let mut prev_total: Option<TokenUsage> = None;
+    let mut session_tracker = SessionBucketTracker::default();
+    let mut session_summary = SessionSummary {
+        id: session_id_from_path(path),
+        tokens: TokenUsage::default(),
+        requests: 0,
+        prompts: 0,
+        loc_added: 0,
+        loc_removed: 0,
+        start: None,
+        end: None,
+    };
 
     let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
     let reader = BufReader::new(file);
@@ -328,19 +447,58 @@ fn scan_file(path: &Path, verbose: bool, timezone: Timezone) -> Result<ScanResul
             }
         };
 
-        let Some(event) = parse_token_event(&value, &mut prev_total, verbose) else {
-            continue;
-        };
+        let timestamp = parse_timestamp(&value);
+        let date_keys = timestamp.map(|ts| build_date_keys(ts, timezone));
 
-        add_event(&mut result, event, timezone);
+        if let Some(ts) = timestamp {
+            if session_summary.start.is_none() {
+                session_summary.start = Some(ts);
+            }
+            session_summary.end = Some(ts);
+        }
+
+        if let Some(event) = parse_token_event(&value, timestamp, &mut prev_total, verbose) {
+            if let Some(keys) = date_keys.as_ref() {
+                session_tracker.note_session(&mut result, keys);
+                add_event(&mut result, &event, Some(keys));
+            } else {
+                add_event(&mut result, &event, None);
+            }
+            session_summary.tokens += event.usage;
+            session_summary.requests += 1;
+        }
+
+        if is_prompt_event(&value) {
+            result.totals.prompts += 1;
+            session_summary.prompts += 1;
+            if let Some(keys) = date_keys.as_ref() {
+                session_tracker.note_session(&mut result, keys);
+                apply_to_buckets(&mut result, keys, |bucket| bucket.add_prompt());
+            }
+        }
+
+        if let Some((added, removed)) = parse_loc_delta(&value) {
+            if added > 0 || removed > 0 {
+                result.totals.add_churn(added, removed);
+                session_summary.loc_added += added;
+                session_summary.loc_removed += removed;
+                if let Some(keys) = date_keys.as_ref() {
+                    session_tracker.note_session(&mut result, keys);
+                    apply_to_buckets(&mut result, keys, |bucket| bucket.add_churn(added, removed));
+                }
+            }
+        }
     }
 
     result.files_scanned = 1;
+    result.totals.sessions += 1;
+    result.biggest_session = Some(session_summary);
     Ok(result)
 }
 
 fn parse_token_event(
     value: &Value,
+    timestamp: Option<DateTime<Utc>>,
     prev_total: &mut Option<TokenUsage>,
     verbose: bool,
 ) -> Option<TokenEvent> {
@@ -353,16 +511,7 @@ fn parse_token_event(
         return None;
     }
 
-    let timestamp = value
-        .get("timestamp")
-        .and_then(|v| v.as_str())
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc));
-
-    let timestamp = match timestamp {
-        Some(ts) => ts,
-        None => return None,
-    };
+    let _timestamp = timestamp.or_else(|| parse_timestamp(value))?;
 
     let info = payload.get("info").unwrap_or(payload);
 
@@ -400,33 +549,123 @@ fn parse_token_event(
         }
     };
 
-    Some(TokenEvent { timestamp, usage })
+    Some(TokenEvent { usage })
 }
 
-fn add_event(result: &mut ScanResult, event: TokenEvent, timezone: Timezone) {
+fn is_prompt_event(value: &Value) -> bool {
+    let payload = match value.get("payload") {
+        Some(Value::Object(map)) => map,
+        _ => return false,
+    };
+
+    match payload.get("type").and_then(|v| v.as_str()) {
+        Some("user_message") => true,
+        Some("message") => payload
+            .get("role")
+            .and_then(|v| v.as_str())
+            .is_some_and(|role| role.eq_ignore_ascii_case("user")),
+        _ => false,
+    }
+}
+
+fn parse_loc_delta(value: &Value) -> Option<(u64, u64)> {
+    let payload = value.get("payload")?;
+    if payload.get("type").and_then(|v| v.as_str()) != Some("function_call_output") {
+        return None;
+    }
+    let output_text = extract_output_text(payload)?;
+    let (added, removed) = parse_loc_from_text(&output_text);
+
+    if added == 0 && removed == 0 {
+        None
+    } else {
+        Some((added, removed))
+    }
+}
+
+fn extract_output_text(payload: &Value) -> Option<String> {
+    let output = payload.get("output")?;
+    match output {
+        Value::String(text) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                if let Some(nested) = parsed.get("output").and_then(|v| v.as_str()) {
+                    return Some(nested.to_string());
+                }
+            }
+            Some(text.clone())
+        }
+        Value::Object(map) => map
+            .get("output")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+static INSERTIONS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\\d+) insertions?\(\+\)").unwrap());
+static DELETIONS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\\d+) deletions?\(-\)").unwrap());
+
+fn parse_loc_from_text(text: &str) -> (u64, u64) {
+    let mut added = 0;
+    let mut removed = 0;
+
+    for caps in INSERTIONS_RE.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            added += m.as_str().parse::<u64>().unwrap_or(0);
+        }
+    }
+
+    for caps in DELETIONS_RE.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            removed += m.as_str().parse::<u64>().unwrap_or(0);
+        }
+    }
+
+    (added, removed)
+}
+
+fn add_event(result: &mut ScanResult, event: &TokenEvent, keys: Option<&DateKeys>) {
     result.totals.add_usage(event.usage);
     result.token_events += 1;
 
-    let date = date_in_timezone(event.timestamp, timezone);
-    let day_key = date.format("%Y-%m-%d").to_string();
-    let month_key = date.format("%Y-%m").to_string();
-    let year_key = date.format("%Y").to_string();
+    if let Some(keys) = keys {
+        apply_to_buckets(result, keys, |bucket| bucket.add_usage(event.usage));
+    }
+}
 
-    result
-        .daily
-        .entry(day_key)
-        .or_default()
-        .add_usage(event.usage);
-    result
-        .monthly
-        .entry(month_key)
-        .or_default()
-        .add_usage(event.usage);
-    result
-        .yearly
-        .entry(year_key)
-        .or_default()
-        .add_usage(event.usage);
+fn apply_to_buckets<F>(result: &mut ScanResult, keys: &DateKeys, mut f: F)
+where
+    F: FnMut(&mut UsageBucket),
+{
+    f(result.daily.entry(keys.day.clone()).or_default());
+    f(result.monthly.entry(keys.month.clone()).or_default());
+    f(result.yearly.entry(keys.year.clone()).or_default());
+}
+
+fn build_date_keys(timestamp: DateTime<Utc>, timezone: Timezone) -> DateKeys {
+    let date = date_in_timezone(timestamp, timezone);
+    DateKeys {
+        day: date.format("%Y-%m-%d").to_string(),
+        month: date.format("%Y-%m").to_string(),
+        year: date.format("%Y").to_string(),
+    }
+}
+
+fn session_id_from_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn parse_timestamp(value: &Value) -> Option<DateTime<Utc>> {
+    value
+        .get("timestamp")
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 fn resolve_timezone(name: Option<&str>) -> Result<Timezone> {
@@ -481,9 +720,11 @@ fn render_chart(
         let bar_len = (ratio * width as f64).round() as usize;
         let bar_len = bar_len.min(width);
         let bar = "█".repeat(bar_len);
+        let loc_added = fmt_compact(bucket.loc_added);
+        let loc_removed = fmt_compact(bucket.loc_removed);
 
         println!(
-            "{:<12} {:>8} | {:<bar_width$}  total {:>8}  in {:>8}  cached {:>8}  out {:>8}  reason {:>7}  reqs {:>4}",
+            "{:<12} {:>8} | {:<bar_width$}  total {:>8}  in {:>8}  cached {:>8}  out {:>8}  reason {:>7}  reqs {:>4}  prompts {:>4}  sessions {:>3}  loc +{:>7} -{:>7}",
             label,
             fmt_compact(value),
             bar,
@@ -493,12 +734,51 @@ fn render_chart(
             fmt_compact(bucket.tokens.output_tokens),
             fmt_compact(bucket.tokens.reasoning_output_tokens),
             bucket.requests,
+            bucket.prompts,
+            bucket.sessions,
+            loc_added,
+            loc_removed,
             bar_width = width
         );
     }
 }
 
-fn print_summary(scan: &ScanResult) {
+fn find_peak<'a>(
+    buckets: &'a BTreeMap<String, UsageBucket>,
+) -> Option<(&'a String, &'a UsageBucket)> {
+    buckets
+        .iter()
+        .filter(|(_, bucket)| bucket.tokens.total_tokens > 0)
+        .max_by_key(|(_, bucket)| bucket.tokens.total_tokens)
+}
+
+fn format_peak(peak: Option<(&String, &UsageBucket)>) -> String {
+    match peak {
+        Some((label, bucket)) => format!("{label} ({})", fmt_compact(bucket.tokens.total_tokens)),
+        None => "n/a".to_string(),
+    }
+}
+
+fn format_session_summary(session: Option<&SessionSummary>, timezone: Timezone) -> String {
+    match session {
+        Some(summary) => {
+            let day = summary
+                .start
+                .map(|ts| build_date_keys(ts, timezone).day)
+                .unwrap_or_else(|| "n/a".to_string());
+            let tokens = fmt_compact(summary.tokens.total_tokens);
+            let loc_added = fmt_compact(summary.loc_added);
+            let loc_removed = fmt_compact(summary.loc_removed);
+            format!(
+                "{} on {} ({} tokens, {} reqs, {} prompts, +{} / -{} LOC)",
+                summary.id, day, tokens, summary.requests, summary.prompts, loc_added, loc_removed
+            )
+        }
+        None => "n/a".to_string(),
+    }
+}
+
+fn print_summary(scan: &ScanResult, timezone: Timezone) {
     let totals = &scan.totals;
     let input_total = totals.tokens.input_tokens + totals.tokens.cached_input_tokens;
     let cache_hit = if input_total > 0 {
@@ -522,26 +802,69 @@ fn print_summary(scan: &ScanResult) {
         .reasoning_output_tokens
         .checked_div(totals.requests.max(1))
         .unwrap_or(0);
+    let active_days = scan
+        .daily
+        .values()
+        .filter(|bucket| bucket.requests > 0)
+        .count() as u64;
+    let avg_active_day = totals
+        .tokens
+        .total_tokens
+        .checked_div(active_days.max(1))
+        .unwrap_or(0);
+
+    let peak_day = format_peak(find_peak(&scan.daily));
+    let peak_month = format_peak(find_peak(&scan.monthly));
+    let biggest_session = format_session_summary(scan.biggest_session.as_ref(), timezone);
+
+    let total_tokens = totals.tokens.total_tokens as f64;
+    let (mix_input, mix_cached, mix_output, mix_reasoning) = if total_tokens > 0.0 {
+        (
+            (totals.tokens.input_tokens as f64 / total_tokens) * 100.0,
+            (totals.tokens.cached_input_tokens as f64 / total_tokens) * 100.0,
+            (totals.tokens.output_tokens as f64 / total_tokens) * 100.0,
+            (totals.tokens.reasoning_output_tokens as f64 / total_tokens) * 100.0,
+        )
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    };
 
     println!(
-        "Scanned {} files, {} lines ({} errors). Found {} token_count events.",
+        "Scanned {} sessions, {} lines ({} errors). Found {} token_count events.",
         scan.files_scanned, scan.lines_seen, scan.lines_failed, scan.token_events
     );
     println!(
-        "Totals: {} tokens (input {} + cached {} → output {} + reasoning {}).",
+        "Totals: {} tokens (in {} | cached {} | out {} | reasoning {}) | LOC +{} / -{}",
         fmt_compact(totals.tokens.total_tokens),
         fmt_compact(totals.tokens.input_tokens),
         fmt_compact(totals.tokens.cached_input_tokens),
         fmt_compact(totals.tokens.output_tokens),
         fmt_compact(totals.tokens.reasoning_output_tokens),
+        fmt_compact(totals.loc_added),
+        fmt_compact(totals.loc_removed),
     );
     println!(
-        "Requests: {} | Avg per request: total {} / output {} / reasoning {} | Cache hit: {:.1}%",
+        "Activity: requests {} | prompts {} | sessions {} | active days {} | avg/request {} | avg/active day {}",
         totals.requests,
+        totals.prompts,
+        totals.sessions,
+        active_days,
         fmt_compact(avg_total),
+        fmt_compact(avg_active_day),
+    );
+    println!(
+        "Averages/request: output {} | reasoning {} | cache hit {:.1}%",
         fmt_compact(avg_output),
         fmt_compact(avg_reasoning),
         cache_hit
+    );
+    println!(
+        "Peaks: day {} | month {} | biggest session {}",
+        peak_day, peak_month, biggest_session
+    );
+    println!(
+        "Mix: input {:.1}% | cached {:.1}% | output {:.1}% | reasoning {:.1}%",
+        mix_input, mix_cached, mix_output, mix_reasoning
     );
 }
 

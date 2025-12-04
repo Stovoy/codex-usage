@@ -53,4 +53,4 @@ codex-usage --root /path/to/sessions
 
 ## Output
 
-The tool prints a summary (totals, averages, cache hit rate) followed by bar charts for each requested granularity. Each row includes total, input, cached input, output, reasoning tokens, and request counts so you can quickly spot heavy days or months.***
+The tool prints a summary (token totals and mix, requests/prompts/sessions, active-day averages, cache hit, code churn, peaks) followed by bar charts for each requested granularity. Each row shows totals plus prompts, sessions, and LOC +/- alongside per-bucket token stats so you can quickly spot heavy days or months.
